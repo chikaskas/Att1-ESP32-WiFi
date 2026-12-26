@@ -2,7 +2,7 @@
 
 ## Intro
 
-ESP32 enabled raw WiFi TX and RX (promiscuous mode) bridge.
+ESP32 enabled raw WiFi RX (promiscuous mode) and TX (packet injection) bridge.
 Briefly, it is firmware that makes an ESP32 based devboard:
     - Hear (receive) almost all ESP32-supported 2.4GHz WiFi frames (802.11b/g/n) on the channel it is tuned to in that moment
     - And return it over the USB virtual serial pretty much as-is* for most frames using the [protocol](./docs/PROTOCOL.md).
