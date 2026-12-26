@@ -1,0 +1,15 @@
+# Target: ESP32 (Xtensa, e.g. ESP32-WROVER module/board)
+CONFIG_IDF_TARGET="esp32"
+CONFIG_ESPTOOLPY_FLASHSIZE_2MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="2MB"
+
+# PSRAM is required for the 1 MB rx_out ring (main.c halts without it).
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_40M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+
+# Wi-Fi driver and promiscuous callback stay on core 0; the RX formatter and
+# serial drain tasks are pinned to core 1 in main.c.
+CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y

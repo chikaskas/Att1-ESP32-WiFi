@@ -1,0 +1,53 @@
+# Local captures, private test data and dev archive (never publish)
+local/
+captures/
+airtest/
+eapol_test/
+*.pcap
+*.pcapng
+*.pcap.gz
+*.22000
+*.16800
+*.hccapx
+*.potfile
+*.jsonl
+*.log
+
+# ESP-IDF build outputs and generated config
+build/
+sdkconfig
+sdkconfig.old
+*.bin
+*.elf
+*.map
+flasher_args.json
+managed_components/
+components/.idf/
+.espressif/
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+dist/
+
+# Editors and OS
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+.vscode/
+.clangd/
+.cache/
+*.swp
+*.swo
+*~
+*.tmp
