@@ -350,10 +350,23 @@ parser ignores protected frames because their payload is ciphertext.)
 
 `TX_FRAME` checks length and CRC, then calls
 `esp_wifi_80211_tx(WIFI_IF_STA, frame, len, false)`. The firmware provides a
-strong definition of `ieee80211_raw_frame_sanity_check()` returning 0, which
-overrides the weak check in `libnet80211.a` so frame types such as QoS data are
-accepted. The device stays promiscuous-only: it never associates or connects,
-as required for `en_sys_seq = false`.
+strong definition of `ieee80211_raw_frame_sanity_check()` returning 0 so frame
+types such as QoS data are accepted. In stock ESP-IDF v6.1.1 the ESP32
+`libnet80211.a` exports that function as a strong global (`T`), so the
+installed library symbol must be weakened (`W`) once with `objcopy` before
+building:
+
+```sh
+xtensa-esp32-elf-objcopy \
+  --weaken-symbol=ieee80211_raw_frame_sanity_check \
+  "$IDF_PATH/components/esp_wifi/lib/esp32/libnet80211.a"
+```
+
+See the build section of [AI_gened_README.md](../AI_gened_README.md) for
+verification and caveats. This is a local ESP-IDF modification, not a
+repository change; without it the link fails with a duplicate definition.
+The device stays promiscuous-only: it never associates or connects, as
+required for `en_sys_seq = false`.
 
 ## 7. Error handling
 
@@ -460,7 +473,7 @@ GET_STATS_RSP, 17 uint32 values (73 bytes total)
 ## 11. Verified behavior
 
 The format and firmware behavior above were verified on an ESP32-WROVER with
-ESP-IDF v6.1.1:
+ESP-IDF v6.1.1 (and the `libnet80211.a` symbol weakened as described in §6.4):
 
 - clean RX windows: all `RX_SHORT` / `RX_LONG` wire CRCs matched the host
   `zlib.crc32`, with zero parser resyncs and zero radio drops;
