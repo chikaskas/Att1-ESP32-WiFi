@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host Python + native C tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test dependency
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+
+      - name: Run host protocol tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build and run native protocol tests
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -I main \
+            tests/test_protocol_c.c main/att1_protocol.c \
+            -o "$RUNNER_TEMP/test_protocol_c"
+          "$RUNNER_TEMP/test_protocol_c"
+
+  firmware-build:
+    name: Build ${{ matrix.target }}
+    needs: host-tests
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - esp32
+          - esp32s2
+          - esp32s3
+          - esp32c2
+          - esp32c3
+          - esp32c5
+          - esp32c6
+          - esp32c61
+          - esp32s31
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build target and verify raw-frame override
+        shell: bash
+        run: |
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          python scripts/build_firmware.py \
+            --targets "${{ matrix.target }}" \
+            --out-dir dist/firmware \
+            --build-root build/matrix
+
+      - name: Upload staged firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.target }}
+          path: dist/firmware
+          if-no-files-found: error

@@ -1,0 +1,14 @@
+{
+  "protocol_version": "1.5",
+  "targets": [
+    {"name": "esp32",   "defaults": "sdkconfig.defaults"},
+    {"name": "esp32s2", "defaults": "sdkconfig.defaults.esp32s2"},
+    {"name": "esp32s3", "defaults": "sdkconfig.defaults.esp32s3"},
+    {"name": "esp32c2", "defaults": "sdkconfig.defaults.esp32c2"},
+    {"name": "esp32c3", "defaults": "sdkconfig.defaults.esp32c3"},
+    {"name": "esp32c5", "defaults": "sdkconfig.defaults.esp32c5"},
+    {"name": "esp32c6", "defaults": "sdkconfig.defaults.esp32c6"},
+    {"name": "esp32c61", "defaults": "sdkconfig.defaults.esp32c61"},
+    {"name": "esp32s31", "defaults": "sdkconfig.defaults.esp32s31"}
+  ]
+}

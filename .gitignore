@@ -45,7 +45,7 @@ dist/
 Thumbs.db
 Desktop.ini
 .vscode/
-.clangd/
+.clangd
 .cache/
 *.swp
 *.swo

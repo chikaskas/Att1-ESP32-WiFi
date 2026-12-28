@@ -1,17 +1,23 @@
 # att1 serial protocol — v1.5
 
-`att1` is an ESP32-WROVER promiscuous 802.11 receiver and raw-frame injector.
-A host controls it over USB serial with the binary protocol described here.
-This document matches the firmware in [`main/main.c`](../main/main.c).
+`att1` is a shared promiscuous 802.11 receiver and raw-frame injector firmware
+for all nine Wi-Fi-capable ESP32 targets (ESP32, ESP32-S2, ESP32-S3, ESP32-C2,
+ESP32-C3, ESP32-C5, ESP32-C6, ESP32-C61, ESP32-S31). A host controls it over
+USB serial with the binary protocol described here. The wire format is
+identical on every target; target differences are internal buffering and the
+host transport. This document matches the firmware in [`main/`](../main/).
 
 > Use only on networks and devices you own or are explicitly authorized to
 > monitor or test.
 
 ## 1. Conventions
 
-- **Transport:** USB-serial (UART bridge on the WROVER) at **921600 8N1** or
-  higher. USB is full duplex; command responses and RX frames share the
-  ESP-to-host direction.
+- **Transport:** selected at build time by Kconfig. Targets with native
+  USB-Serial/JTAG default to the `usb_serial_jtag` driver, where the host baud
+  setting is accepted but does not change the USB bit rate. The other targets
+  default to UART0 at **921600 8N1** (configurable with `CONFIG_ATT1_UART_BAUD`).
+  USB is full duplex; command responses and RX frames share the ESP-to-host
+  direction.
 - **Byte order:** little-endian everywhere.
 - **Field sizes:**
   - `FRAME_NUMBER` = uint32 (4 bytes)
@@ -20,10 +26,11 @@ This document matches the firmware in [`main/main.c`](../main/main.c).
   - `BYTES_QUED` = uint32 (4 bytes)
   - `RSSI` = int8, `RATE` = uint8, `CHANNEL` = uint8
 - **Frame numbers:** independent TX and RX uint32 counters, wrapping mod 2^32.
-- **Checksum:** CRC32 (IEEE 802.3, reflected, polynomial `0xEDB88320`), as
-  computed by `esp_rom_crc32_le()`. It covers the payload only:
-  `FRAME` in `TX_FRAME` and `RX_SHORT`, `HEADER` in `RX_LONG`. It is not the
-  802.11 FCS.
+- **Checksum:** CRC32 (IEEE 802.3, reflected, polynomial `0xEDB88320`) using
+  the shared portable slice-by-4 implementation in `main/att1_protocol.c`;
+  results are identical to `zlib.crc32` and `esp_rom_crc32_le()`. It covers
+  the payload only: `FRAME` in `TX_FRAME` and `RX_SHORT`, `HEADER` in
+  `RX_LONG`. It is not the 802.11 FCS.
 - **Delimiters:** every message begins with `0x3C` (`<`) and ends with `0x3E`
   (`>`). Parsers read fixed field lengths and use `0x3E` only as a confirmation
   byte, so payload bytes may freely contain `0x3C` or `0x3E`.
@@ -46,13 +53,26 @@ This document matches the firmware in [`main/main.c`](../main/main.c).
 | `ACTIVE_CHANNEL` | 1 | TX channel while RX is off and before any channel is set |
 | RX state | off | RX is enabled by `SET_CHANNEL(1..14)` |
 | `esp_wifi_80211_tx` length | 24..1500 | hard ESP-IDF limits; enforced by `TX_FRAME` |
-| `rx_in` | 32 KiB, internal RAM | variable-length record pool written by the Wi-Fi callback |
-| `rx_out` | 1 MB, PSRAM | ring of formatted RX messages |
-| `cmd_out` | 4 KiB, internal RAM | ring of command responses |
+| RX storage backend | selected at boot | PSRAM backend when compiled and usable; otherwise internal-SRAM backend |
+| `rx_in` | 32 KiB, internal RAM | PSRAM backend only: heap-allocated variable-length record pool written by the Wi-Fi callback |
+| `rx_out` | 64 KiB..`CONFIG_ATT1_PSRAM_RING_MAX_KB`, PSRAM | PSRAM backend only: dynamically sized ring of formatted RX messages; largest power of two ≤ cap (default cap 2048 KiB = 2 MiB) that allocates, minimum 64 KiB |
+| `rx_ring` | 64 KiB, internal SRAM | internal-SRAM backend only: heap-allocated unified variable-length record ring shared by callback, formatter, and drain |
+| `drain_batch_buf` | 4 KiB, internal SRAM | internal-SRAM backend only: heap-allocated staging buffer for one batched transport write (complete messages only) |
+| UART TX / RX rings | 8 KiB / 4 KiB, internal SRAM | UART transport defaults (`CONFIG_ATT1_UART_TX_BUF_SIZE`, `CONFIG_ATT1_UART_RX_BUF_SIZE`) |
+| `USB-Serial/JTAG` TX / RX | 8 KiB / 4 KiB, internal SRAM | USB transport defaults (`CONFIG_ATT1_USB_TX_BUF_SIZE`, `CONFIG_ATT1_USB_RX_BUF_SIZE`) |
+| `cmd_out` | 4 KiB, internal SRAM | ring of command responses on all targets |
 
-The WROVER's PSRAM is required for `rx_out` (`CONFIG_SPIRAM=y`). If the 1 MB
-allocation fails at boot the firmware prints an error on the serial port and
-halts.
+Storage is selected at boot by `att1_storage_init()`. When the target supports
+PSRAM and `CONFIG_SPIRAM=y`, the PSRAM backend probes
+`heap_caps_get_total_size(MALLOC_CAP_SPIRAM)` and tries to allocate the largest
+power-of-two `rx_out` up to `CONFIG_ATT1_PSRAM_RING_MAX_KB` (down to 64 KiB).
+If PSRAM is absent, `CONFIG_SPIRAM_IGNORE_NOTFOUND=y` allows boot to continue,
+and the storage dispatcher falls back to the internal-SRAM backend. A failed
+PSRAM allocation (for example on a smaller module or when RAM is fragmented)
+also falls back to internal storage. Each backend allocates its buffers only
+when selected, so the unused path does not consume static BSS. If both
+backends fail to initialize, the firmware writes an error message on the host
+transport and halts.
 
 ## 3. Host → ESP commands
 
@@ -120,13 +140,34 @@ unit.
 ```
 
 `BYTES_QUED` is a snapshot of the bytes pending on the host-facing serial path
-when the response is built, excluding the response itself:
+when the response is built, excluding the response itself. It is advisory and
+not a flow-control credit. It is the sum of the active storage backend's
+pending RX bytes, `cmd_out` pending bytes, and the transport's pending estimate.
 
-```
-BYTES_QUED = rx_out_used + cmd_out_used + UART TX FIFO used bytes
-```
+- **PSRAM backend:** storage pending bytes are the formatted RX bytes in
+  `rx_out` (`rx_out_head - rx_out_tail`):
+  ```
+  BYTES_QUED = rx_out pending + cmd_out pending + transport pending estimate
+  ```
+- **Internal-SRAM backend:** storage pending bytes are finalized RX wire bytes
+  not yet handed to the transport:
+  ```
+  BYTES_QUED = (fmt_wire_bytes - drain_wire_bytes) + cmd_out pending
+             + transport pending estimate
+  ```
+- **Transport pending estimate:** UART reports TX FIFO used bytes; the native
+  USB-Serial/JTAG driver does not expose TX ring occupancy, so it reports an
+  approximate 0 or 64 bytes depending on whether the TX FIFO reports writable
+  space.
 
-It can become stale immediately because the serial drain task runs
+Per-message `BYTES_QUED` fields in `RX_SHORT`/`RX_LONG` are snapshots taken
+while building/draining the message. On the internal-SRAM backend they count
+wire bytes already staged earlier in the current drain batch plus `cmd_out`
+pending and the transport estimate, and exclude messages still queued for
+later batches. On the PSRAM backend they reflect already-formatted messages
+(relative to the snapshot point) plus `cmd_out` and transport pending.
+
+The snapshot can become stale immediately because the serial drain task runs
 concurrently. `POLL_RSP` has no tag, so its first bytes can coincidentally look
 like one of the tagged responses. A host parser should try tagged
 interpretations first and fall back to `POLL_RSP` when they do not validate.
@@ -236,10 +277,10 @@ The 17 fields, in order:
 |---:|---|---|
 | 0 | `drops_cb` | total frames dropped by the Wi-Fi callback |
 | 1 | `drops_fmt` | total records dropped by the RX formatter |
-| 2 | `drops_rx_out` | messages dropped because `rx_out` (1 MB) was full |
+| 2 | `drops_rx_out` | PSRAM backend: messages dropped because the `rx_out` ring was full; internal-SRAM backend: always 0 (formatter finalizes in place and drain backpressures; storage-full drops occur at the callback in #5) |
 | 3 | `drops_cmd_out` | responses dropped because `cmd_out` (4 KB) was full |
 | 4 | `drops_cb_len` | callback drops because `true_len < 2` |
-| 5 | `drops_cb_full` | callback drops because `rx_in` (32 KiB) was full |
+| 5 | `drops_cb_full` | callback drops because the active RX storage was full (`rx_in` 32 KiB on the PSRAM backend, unified `rx_ring` 64 KiB on the internal-SRAM backend) |
 | 6 | `drops_cb_small` | callback drops because `sig_len < 6` |
 | 7 | `drops_cb_big` | reserved, always 0 |
 | 8 | `max_sig_len` | largest true frame length seen (FCS stripped) |
@@ -281,47 +322,75 @@ stored prefix. Invalid headers are dropped and counted in `drops_fmt*`.
 
 ## 6. Firmware architecture
 
-### 6.1 Data flow
+### 6.1 Shared modules and data flow
+
+The firmware is one codebase split into capability-selected modules:
+
+- `main/main.c` — application/radio setup, promiscuous callback, command
+  handlers, strong `ieee80211_raw_frame_sanity_check()` override, and task
+  creation.
+- `main/att1_protocol.c` / `.h` — shared wire message builders, 802.11 header
+  length validation, and portable slice-by-4 CRC32.
+- `main/att1_state.c` / `.h` — shared radio state, cumulative `GET_STATS`
+  counters, the 4 KiB `cmd_out` ring, task notifications, and pending-byte
+  accounting.
+- `main/att1_transport.c` / `.h` — UART0 or USB-Serial/JTAG selected at build
+  time by `CONFIG_ATT1_HOST_TRANSPORT_*`.
+- `main/att1_storage.c` / `.h` — boot-time selection and dispatch for the RX
+  storage backend.
+- `main/att1_storage_psram.c` — PSRAM backend (`rx_in` internal pool +
+  dynamically sized PSRAM `rx_out` ring); compiled only when the target
+  supports PSRAM and `CONFIG_SPIRAM=y`.
+- `main/att1_storage_internal.c` — internal-SRAM unified-ring backend; always
+  compiled and used by no-PSRAM targets or as the PSRAM fallback.
+
+**PSRAM backend (UART or USB-Serial/JTAG):**
 
 ```
 air → Wi-Fi driver → callback → rx_in → RX formatter → rx_out ─┐
-                                                               ├→ UART → host
-host → UART → command handler → cmd_out ───────────────────────┘
+                                                               ├→ transport → host
+host → transport → command handler → cmd_out ─────────────────┘
                     │
                     └→ esp_wifi_80211_tx() → air
 ```
 
-| Task | Priority | Core | Role |
+**Internal-SRAM backend (UART or USB-Serial/JTAG):**
+
+```
+air → Wi-Fi driver → callback → 64 KiB unified RX ring (raw records)
+      → formatter (finalizes metadata in place, zero payload copy)
+      → drain (4 KiB staging batch) → transport → host
+host → transport → command handler ─┬→ cmd_out → drain → host
+                                     └→ esp_wifi_80211_tx() → air
+```
+
+| Task | Priority | Core placement | Role |
 |---|---:|---|---|
-| Wi-Fi driver | 23 | 0 | runs the promiscuous callback |
+| Wi-Fi driver | 23 | core 0 | runs the promiscuous callback |
 | Command handler | 22 | unpinned | parses host commands, builds responses |
-| RX formatter | 21 | 1 | turns `rx_in` records into `RX_SHORT` / `RX_LONG` in `rx_out` |
-| Serial drain | 15 | 1 | drains `cmd_out` first, then `rx_out`, to UART |
+| RX formatter | 21 | core 1 on multi-core targets, unpinned on single-core | PSRAM: turns `rx_in` records into `RX_SHORT`/`RX_LONG` in `rx_out`; internal: validates records and finalizes metadata in place in the unified ring |
+| Serial drain | 15 | core 1 on multi-core targets, unpinned on single-core | drains `cmd_out` first, then `rx_out` (PSRAM) or complete-message batches from the unified ring (internal) to the transport |
+
+`formatter_stack` is 6 KiB for the internal backend and 8 KiB for the PSRAM
+backend; the drain stack is 6 KiB for both. On single-core targets
+(`SOC_CPU_CORES_NUM == 1`) all application tasks are unpinned; the priority
+order (Wi-Fi 23, command 22, formatter 21, drain 15) is unchanged. On
+multi-core targets the Wi-Fi driver is configured on core 0
+(`CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y`) and formatter/drain are pinned to
+core 1.
 
 ### 6.2 Receive path
 
-The promiscuous callback runs in the Wi-Fi driver task. For every callback:
+**Common rules (all targets).** The promiscuous callback runs in the Wi-Fi
+driver task. For every callback:
 
 1. Assign the next RX frame number unconditionally, before any drop check.
 2. Reject `WIFI_PKT_MISC` and `rx_ctrl.rx_state != 0`.
 3. Reject `sig_len < 6`; otherwise `true_len = sig_len - 4` (strip trailing FCS).
 4. Snapshot `MAX_LENGTH`. If `true_len <= MAX_LENGTH`, store the full frame;
    otherwise store only `min(true_len, 64)` header bytes.
-5. Reserve `align4(12 + stored_len)` bytes in the 32 KiB `rx_in` pool. If it
-   does not fit, drop the frame and count it (`drops_cb_full`).
-
-Each `rx_in` record is `[12-byte header][stored payload][0–3 pad bytes]`, may
-wrap around the physical end of the pool, and contains:
-
-| Offset | Size | Field |
-|---:|---:|---|
-| 0 | 4 | `frame_number` |
-| 4 | 2 | `true_len` (FCS-stripped) |
-| 6 | 2 | `stored_len` |
-| 8 | 1 | `rssi` |
-| 9 | 1 | `rate` |
-| 10 | 1 | `channel` |
-| 11 | 1 | `flags` (bit 0 = body complete) |
+5. Reserve record space in the RX storage. If it does not fit, drop the frame
+   and count it (`drops_cb_full` and `drops_cb`).
 
 The formatter emits `RX_SHORT` only if the record is complete and
 `true_len <= MAX_LENGTH` at format time; otherwise it emits `RX_LONG` with the
@@ -337,6 +406,115 @@ queued:
 the same storage and emission rules as every other frame. (The host-side EAPOL
 parser ignores protected frames because their payload is ciphertext.)
 
+**PSRAM backend (`rx_in` → `rx_out`).** At boot the backend allocates 32 KiB
+of internal SRAM for `rx_in` and the largest power-of-two `rx_out` ring up to
+`CONFIG_ATT1_PSRAM_RING_MAX_KB` (default 2048 KiB = 2 MiB) that fits in PSRAM,
+with a 64 KiB minimum. If PSRAM is absent or no allocation succeeds it returns
+control to the storage dispatcher for internal-SRAM fallback. The callback
+reserves `align4(12 + stored_len)` bytes in the 32 KiB internal-RAM `rx_in`
+pool. Each record is `[12-byte header][stored payload][0–3 pad bytes]`, may
+wrap around the physical end of the pool, and contains:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | `frame_number` |
+| 4 | 2 | `true_len` (FCS-stripped) |
+| 6 | 2 | `stored_len` |
+| 8 | 1 | `rssi` |
+| 9 | 1 | `rate` |
+| 10 | 1 | `channel` |
+| 11 | 1 | `flags` (bit 0 = body complete) |
+
+The formatter builds each `RX_SHORT` / `RX_LONG` message directly in the
+PSRAM `rx_out` ring; if a message does not fit, `drops_rx_out` increments and
+that record is not emitted.
+
+**Internal-SRAM backend (unified 64 KiB internal ring).** The backend
+heap-allocates the 64 KiB `rx_ring` and 4 KiB `drain_batch_buf` from internal
+SRAM when selected. The callback, formatter, and drain share one 64 KiB byte
+ring using monotonic byte counters:
+
+- `rx_ring_head`: next free byte; the callback writes raw records here.
+- `rx_fmt_head`: next record for the formatter; records in
+  `[rx_fmt_head, rx_ring_head)` are raw, `[rx_drain_tail, rx_fmt_head)` are
+  finalized.
+- `rx_drain_tail`: oldest finalized record not yet emitted to the transport.
+
+The callback checks `(rx_ring_head - rx_drain_tail) + rec_size > 65536`; if the
+ring is full it drops the frame and increments `drops_cb_full` and `drops_cb`.
+Each record is `[20-byte metadata][stored payload][0–3 pad bytes]` with
+`rec_size = align4(20 + stored_len)` and may wrap around the physical end of
+the ring:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | `frame_number` |
+| 4 | 4 | `checksum` (payload CRC for `RX_SHORT`, header CRC for `RX_LONG`) |
+| 8 | 2 | `true_len` (FCS-stripped) |
+| 10 | 2 | `stored_len` |
+| 12 | 2 | `header_len` (0 = `RX_SHORT`, otherwise validated `RX_LONG` header length) |
+| 14 | 2 | `wire_len` (final wire message length; 0 for a dropped record) |
+| 16 | 1 | `rssi` (int8) |
+| 17 | 1 | `rate` |
+| 18 | 1 | `channel` |
+| 19 | 1 | `flags` (bit 0 = body complete, bit 1 = drop) |
+
+The formatter walks raw records in `[rx_fmt_head, rx_ring_head)` and
+finalizes each one **in place**:
+
+1. Read the 20-byte metadata and compute `rec_size` from `stored_len`.
+2. If the body-complete flag is set, `stored_len == true_len`, and
+   `true_len <= MAX_LENGTH` at format time, compute the payload CRC32 over the
+   stored payload (handling ring wrap) and finalize as `RX_SHORT`:
+   `header_len = 0`, `wire_len = 21 + true_len`, drop flag cleared.
+3. Otherwise read up to the stored 64-byte prefix, validate the 802.11 header
+   per §5 against `true_len` and the stored prefix, and finalize as `RX_LONG`:
+   `header_len = hlen`, `wire_len = 23 + hlen`, `checksum = CRC32(header)`.
+   If header validation fails, increment the matching `drops_fmt_*` counter and
+   `drops_fmt`, set the drop flag, and zero `checksum`, `header_len`, and
+   `wire_len`.
+4. Write only the updated 20-byte metadata back at the record position; the
+   stored payload is never copied or moved. Publish the advanced
+   `rx_fmt_head` and notify the drain task once per pass.
+
+Drain skips records with the drop flag (they produce no wire bytes), so frame
+numbers keep gaps for formatter-dropped headers and `drops_fmt*` accounts for
+them, matching the PSRAM backend. Because the payload is finalized in place and
+drain backpressures instead of discarding finalized messages,
+`drops_rx_out` is always 0 on the internal-SRAM backend; if the host stops
+reading, the unified ring fills and drops occur at the callback
+(`drops_cb_full`).
+
+**Shared CRC32.** At boot `att1_crc32_init()` builds four 256-entry CRC32
+tables (IEEE 802.3, reflected, polynomial `0xEDB88320`).
+`att1_crc32_update()` processes four input bytes per iteration (slice-by-4) and
+returns the same result as `zlib.crc32` and `esp_rom_crc32_le()`. The formatter
+uses it for `RX_SHORT` frame CRCs and `RX_LONG` header CRCs; `TX_FRAME`
+validation and the native C tests use the same helper. In local C3 profiling
+it ran at about 12.3 cycles/byte on 256- and 1500-byte buffers versus about
+16.0 cycles/byte for the ROM routine, with zero mismatches across tested
+lengths.
+
+**Internal-SRAM drain.** Command responses are always written ahead of RX
+data and only between complete wire messages. For RX data the drain copies
+complete messages (header, payload, trailer) from the ring into the 4 KiB
+`drain_batch_buf` until the next message would exceed the remaining batch (or
+the batch reaches 4 KiB), then sends the entire batch with one
+`att1_transport_write()` call. A wire message is never split across transport
+writes. After the write returns, `drain_wire_bytes` advances and the drain
+checks `cmd_out` again before continuing with RX records.
+
+With the native USB-Serial/JTAG transport,
+`usb_serial_jtag_write_bytes()` blocks when the USB TX ring (8 KiB) is full,
+which propagates host backpressure to the unified ring. With UART, the UART
+driver/TX FIFO applies its own backpressure. If the host pauses reading, the
+callback keeps assigning frame numbers and fills the ring; when full, further
+frames are dropped and counted in `drops_cb_full` and `drops_cb`. Once the host
+resumes, queued finalized records are delivered intact with no partial
+messages and no `drops_rx_out`. Command responses queued during the stall are
+emitted between complete messages once the drain can write; if `cmd_out`
+(4 KiB) overflows during a prolonged stall, `drops_cmd_out` increments.
+
 ### 6.3 Filters
 
 - Promiscuous filter: `MGMT | CTRL | DATA | DATA_MPDU | DATA_AMPDU`.
@@ -348,25 +526,18 @@ parser ignores protected frames because their payload is ciphertext.)
 
 ### 6.4 Transmit path
 
-`TX_FRAME` checks length and CRC, then calls
+`TX_FRAME` checks length and CRC with the shared `att1_crc32()`, then calls
 `esp_wifi_80211_tx(WIFI_IF_STA, frame, len, false)`. The firmware provides a
 strong definition of `ieee80211_raw_frame_sanity_check()` returning 0 so frame
-types such as QoS data are accepted. In stock ESP-IDF v6.1.1 the ESP32
-`libnet80211.a` exports that function as a strong global (`T`), so the
-installed library symbol must be weakened (`W`) once with `objcopy` before
-building:
-
-```sh
-xtensa-esp32-elf-objcopy \
-  --weaken-symbol=ieee80211_raw_frame_sanity_check \
-  "$IDF_PATH/components/esp_wifi/lib/esp32/libnet80211.a"
-```
-
-See the build section of [AI_gened_README.md](../AI_gened_README.md) for
-verification and caveats. This is a local ESP-IDF modification, not a
-repository change; without it the link fails with a duplicate definition.
-The device stays promiscuous-only: it never associates or connects, as
-required for `en_sys_seq = false`.
+types such as QoS data are accepted. Some prebuilt ESP-IDF `libnet80211.a`
+archives export that symbol as a strong global while others export it as weak.
+`main/CMakeLists.txt` adds `-Wl,--allow-multiple-definition` so the definition
+in `main.c.obj` always wins without modifying the installed ESP-IDF tree.
+`scripts/build_firmware.py` verifies in each target's `att1.map` that
+`ieee80211_raw_frame_sanity_check` resolves to
+`esp-idf/main/libmain.a(main.c.obj)` and fails the build otherwise. All
+targets stay promiscuous-only: they never associate or connect, as required for
+`en_sys_seq = false`.
 
 ## 7. Error handling
 
@@ -375,9 +546,10 @@ required for `en_sys_seq = false`.
 | `WIFI_PKT_MISC` or `rx_state != 0` | rejected; frame number still consumed; `drops_cb++` |
 | `sig_len < 6` | rejected; `drops_cb_small++`, `drops_cb++` |
 | `true_len` > `MAX_LENGTH` at arrival | only 64-byte prefix stored; emitted as `RX_LONG` later |
-| `rx_in` full | dropped; `drops_cb_full++`, `drops_cb++` |
-| Invalid header on `RX_LONG` path | dropped; matching `drops_fmt_*` counter increments |
-| `rx_out` full | message dropped; `drops_rx_out++` |
+| RX storage full (`rx_in` on PSRAM backend, unified ring on internal backend) | dropped; `drops_cb_full++`, `drops_cb++` |
+| Invalid header on `RX_LONG` path | dropped; matching `drops_fmt_*` counter increments (backends emit no wire bytes for the dropped record) |
+| `rx_out` full (PSRAM backend only) | message dropped; `drops_rx_out++`; on the internal backend this counter stays 0 |
+| Host stops reading (transport backpressure) | drain blocks on transport write; active storage fills (PSRAM: `rx_out` drops then `rx_in` callback drops; internal: unified-ring callback drops); queued finalized records resume intact when host reads |
 | `cmd_out` full | response dropped; `drops_cmd_out++` (does not occur in normal use) |
 | `SET_CHANNEL` out of range (15..255) | radio unchanged; response echoes previous channel |
 | `SET_CHANNEL` driver failure | radio unchanged; response echoes previous channel |
@@ -405,11 +577,12 @@ asynchronous and this firmware does not wait for an airtime event.
 - Broadcast and multicast frames have no link-layer acknowledgement, so
   "aired" cannot be confirmed universally.
 
-## 9. ESP32 coverage limits
+## 9. Coverage limits
 
 - 2.4 GHz only, one tuned 20 MHz channel at a time.
-- Decodes 802.11b/g/n frames. 802.11ac (VHT) and 802.11ax (HE) data/extended
-  frames are not demodulated by the ESP32.
+- The documented RX path covers 802.11b/g/n frames. 802.11ac (VHT) and
+  802.11ax (HE) data/extended frames are not decoded as such. Wi-Fi
+  6-capable targets (ESP32-C5/C6/C61/S31) have not been hardware-validated.
 - Some MIMO frames are presented by the driver as zero-payload `MISC` callbacks
   and cannot be forwarded as raw frames; they are filtered.
 - Some newer control formats with standard control subtypes are still visible
@@ -472,10 +645,35 @@ GET_STATS_RSP, 17 uint32 values (73 bytes total)
 
 ## 11. Verified behavior
 
-The format and firmware behavior above were verified on an ESP32-WROVER with
-ESP-IDF v6.1.1 (and the `libnet80211.a` symbol weakened as described in §6.4):
+The shared firmware compiles and links for all nine targets with ESP-IDF
+v6.1.1. For every target, `scripts/build_firmware.py` verifies that the linker
+map resolves `ieee80211_raw_frame_sanity_check` to
+`esp-idf/main/libmain.a(main.c.obj)`.
 
-- clean RX windows: all `RX_SHORT` / `RX_LONG` wire CRCs matched the host
+### Shared refactored firmware — ESP32-C3 hardware validation
+
+Hardware: ESP32-C3 rev v0.4, 160 MHz, 2 MB flash, native USB-Serial/JTAG;
+internal-SRAM storage backend; flashed with `esptool --no-stub`.
+
+- `host/selftest.py` (channel 6, 3-second RX windows) passed with the
+  refactored shared firmware:
+  - `POLL`, `SET_MAX_LENGTH` echoes, `SET_CHANNEL`, RX silence after
+    `SET_CHANNEL(0)`, and 17-field `GET_STATS_RSP` all passed;
+  - RX window 1 (`MAX_LENGTH=1500`): 1,063 `RX_SHORT` frames (0 `RX_LONG`),
+    all 1,063 wire CRCs valid, contiguous frame numbers 0..1062;
+  - RX window 2 (`MAX_LENGTH=100`): 1,475 messages, all wire CRCs valid
+    (1,333 `RX_SHORT` with max length 28 bytes, 142 `RX_LONG`);
+  - `GET_STATS` drop counters were all 0;
+  - TX checks all passed: 23-byte and 1501-byte frames → `TX_FRAME_NACK` 0x01,
+    bad CRC → 0x05, probe request and 1500-byte frame → `TX_FRAME_RSP`.
+- Host unit tests: 48 Python tests pass; native C protocol tests pass.
+
+### Earlier hardware validation — ESP32-WROVER (v7 path)
+
+Before the shared modular refactor, ESP32-WROVER hardware validation with
+ESP-IDF v6.1.1 verified:
+
+- clean RX windows: all `RX_SHORT`/`RX_LONG` wire CRCs matched host
   `zlib.crc32`, with zero parser resyncs and zero radio drops;
 - `GET_STATS_RSP`: 73 bytes / 17 fields;
 - `MAX_LENGTH` changes while records were queued behaved as described in §6.2
@@ -488,3 +686,53 @@ ESP-IDF v6.1.1 (and the `libnet80211.a` symbol weakened as described in §6.4):
   zero resyncs;
 - a 60 s live capture on one channel: 6,604 RX frames (6,588 `RX_SHORT`,
   16 `RX_LONG`), frame numbers contiguous with no gaps, all drop counters 0.
+
+The refactored shared firmware builds and links for ESP32 (PSRAM + internal
+backends compiled); WROVER runtime re-validation with the refactored build is
+deferred pending the host-side USB serial driver issue. The same image covers
+ESP32-WROOM/no-PSRAM via runtime fallback to the internal-SRAM backend; that
+configuration is also deferred for hardware validation.
+
+### Internal-SRAM path profiling (local instrumented C3 builds)
+
+Local stress and profiling tests used an ignored instrumented build derived
+from the same internal-ring algorithm; no instrumentation is present in the
+tracked production firmware:
+
+- **CRC32 self-test/benchmark:** 0 mismatches against `esp_rom_crc32_le()`
+  across lengths 0–1500 and split updates; slice-by-4 `att1_crc32_update()`
+  measured 12.38 vs 16.11 cycles/byte (256 B) and 12.27 vs 16.02 cycles/byte
+  (1500 B), about 1.31× faster than the ROM routine.
+- **Ring wrap:** 254 `RX_SHORT` frames over 1.40 ring laps (92,024 ring
+  bytes); max occupancy 984/65,536; 0 drops, 0 ordering/CRC/header errors,
+  0 resyncs.
+- **Full ring / backpressure:** with drain paused 20 s, occupancy reached
+  65,424/65,536; `drops_cb_full=91` and `drops_cb=91` matched 91 missing frame
+  numbers; after resume 283 queued records drained (135 USB batches) with 0
+  CRC/header/ordering errors and 0 resyncs. Host-side read pauses of 5 s and
+  15 s (128 and 348 frames, 49,710 and 122,232 wire bytes) replayed with 0
+  drops, 0 errors, and 0 resyncs.
+- **Queued `MAX_LENGTH` changes:** lowering 1500 → 100 with 1,488 raw bytes
+  queued emitted 4 old records as `RX_LONG` and 0 as oversized `RX_SHORT`;
+  raising 100 → 1500 with 1,260 raw bytes queued left 15 old prefix-only
+  records as `RX_LONG` and produced no old `RX_SHORT` above 100. All CRCs
+  matched and 0 resyncs.
+- **Command interleaving:** under RX load, 285 interleaved commands (204
+  `POLL`, 49 `GET_STATS`, 32 `SET_MAX_LENGTH`) all received matching
+  responses alongside 90 valid RX messages, with 0 errors and 0 resyncs.
+- **Formatter/profiling:** a comparable normal-mode profile measured 19.72 µs
+  per formatter record (CRC 15.99 µs) versus the pre-redesign baseline 26.20 µs
+  (CRC 19.00 µs). A `MAX_LENGTH=64` long-path profile measured 6.55 µs per
+  formatter record (long header CRC 2.00 µs, emit 1.36 µs) versus the baseline
+  10.18 µs (CRC 2.60 µs, emit 2.99 µs). Sparse ambient traffic usually produced
+  one-message drain batches; under queued backlog batching averaged about 2.1
+  wire messages per USB write.
+- **Memory/stack:** instrumented build reported 69,964 bytes internal-SRAM
+  free after init, minimum 65,736 bytes free, largest free block 57,344 bytes
+  (including ~32 KiB of local profiling timestamp arrays). Stack high-water
+  marks: drain 5,116 / 6,144 bytes free, formatter 5,752 / 6,144 bytes free,
+  command 6,128 / 8,192 bytes free.
+
+Deferred hardware coverage: ESP32-WROOM/no-PSRAM internal-SRAM path on actual
+hardware, ESP32-WROVER refactored build re-run, other supported target boards,
+and a hard realistic busy-RF-environment load test.

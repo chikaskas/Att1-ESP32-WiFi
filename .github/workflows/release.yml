@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  firmware-build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - esp32
+          - esp32s2
+          - esp32s3
+          - esp32c2
+          - esp32c3
+          - esp32c5
+          - esp32c6
+          - esp32c61
+          - esp32s31
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build target and verify raw-frame override
+        shell: bash
+        run: |
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          python scripts/build_firmware.py \
+            --targets "${{ matrix.target }}" \
+            --out-dir dist/firmware \
+            --build-root build/matrix
+
+      - name: Upload staged firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.target }}
+          path: dist/firmware
+          if-no-files-found: error
+
+  publish:
+    name: Package and publish release
+    needs: firmware-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download all target firmware
+        uses: actions/download-artifact@v4
+        with:
+          pattern: firmware-*
+          path: dist/firmware
+          merge-multiple: true
+
+      - name: Package release assets
+        run: |
+          python scripts/package_release.py \
+            --version "${GITHUB_REF_NAME}" \
+            --firmware-dir dist/firmware \
+            --out-dir dist/release \
+            --idf-version v6.1.1
+
+      - name: Smoke-check packaged firmware metadata
+        run: |
+          test -s "dist/release/att1-${GITHUB_REF_NAME}-manifest.json"
+          test -s "dist/release/SHA256SUMS"
+          for target in esp32 esp32s2 esp32s3 esp32c2 esp32c3 esp32c5 esp32c6 esp32c61 esp32s31; do
+            test -s "dist/release/att1-${GITHUB_REF_NAME}-${target}-merged.bin"
+            test -s "dist/release/att1-${GITHUB_REF_NAME}-${target}.zip"
+          done
+          (cd dist/release && sha256sum -c SHA256SUMS)
+
+      - name: Upload release build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/release/* \
+            --title "att1 ${GITHUB_REF_NAME}" \
+            --generate-notes

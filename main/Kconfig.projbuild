@@ -1,0 +1,59 @@
+menu "att1 firmware"
+
+    choice ATT1_HOST_TRANSPORT
+        prompt "Host transport"
+        default ATT1_HOST_TRANSPORT_USB_SERIAL_JTAG if SOC_USB_SERIAL_JTAG_SUPPORTED
+        default ATT1_HOST_TRANSPORT_UART
+
+        config ATT1_HOST_TRANSPORT_UART
+            bool "UART"
+        config ATT1_HOST_TRANSPORT_USB_SERIAL_JTAG
+            bool "USB-Serial/JTAG"
+            depends on SOC_USB_SERIAL_JTAG_SUPPORTED
+    endchoice
+
+    config ATT1_UART_BAUD
+        int "UART baud rate"
+        default 921600
+        range 9600 5000000
+        depends on ATT1_HOST_TRANSPORT_UART
+        help
+            Host UART baud rate. The host tools must open the port at the same
+            baud rate. Native USB-Serial/JTAG ignores this setting.
+
+    config ATT1_UART_TX_BUF_SIZE
+        int "UART TX ring buffer size"
+        default 8192
+        range 512 65536
+        depends on ATT1_HOST_TRANSPORT_UART
+
+    config ATT1_UART_RX_BUF_SIZE
+        int "UART RX ring buffer size"
+        default 4096
+        range 512 65536
+        depends on ATT1_HOST_TRANSPORT_UART
+
+    config ATT1_USB_TX_BUF_SIZE
+        int "USB-Serial/JTAG TX ring buffer size"
+        default 8192
+        range 512 65536
+        depends on ATT1_HOST_TRANSPORT_USB_SERIAL_JTAG
+
+    config ATT1_USB_RX_BUF_SIZE
+        int "USB-Serial/JTAG RX ring buffer size"
+        default 4096
+        range 512 65536
+        depends on ATT1_HOST_TRANSPORT_USB_SERIAL_JTAG
+
+    config ATT1_PSRAM_RING_MAX_KB
+        int "Maximum PSRAM RX ring size (KiB)"
+        default 2048
+        range 64 16384
+        depends on SOC_SPIRAM_SUPPORTED
+        help
+            Upper bound for the PSRAM RX output ring. At boot the firmware
+            selects the largest power-of-two size up to this cap that fits in
+            the available PSRAM; if PSRAM is absent or allocation fails it
+            falls back to the internal-SRAM storage path.
+
+endmenu
