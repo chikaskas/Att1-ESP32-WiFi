@@ -668,6 +668,24 @@ internal-SRAM storage backend; flashed with `esptool --no-stub`.
     bad CRC → 0x05, probe request and 1500-byte frame → `TX_FRAME_RSP`.
 - Host unit tests: 48 Python tests pass; native C protocol tests pass.
 
+### Shared refactored firmware — ESP32-WROVER hardware validation
+
+Hardware: ESP32-WROVER (ESP32-D0WDQ6 revision v1.0, with PSRAM), 2 MB flash
+configuration, UART0 at 921600 baud; flashed with the normal stub flow from
+the refactored `esp32` build.
+
+- `host/selftest.py` (channel 6, 3-second RX windows) passed with **0 parser
+  resyncs**:
+  - `POLL`, `SET_MAX_LENGTH` echoes, `SET_CHANNEL`, RX silence after
+    `SET_CHANNEL(0)`, and 17-field `GET_STATS_RSP` all passed;
+  - RX window 1 (`MAX_LENGTH=1500`): 259 `RX_SHORT` frames (0 `RX_LONG`),
+    all 259 wire CRCs valid, contiguous frame numbers 0..258;
+  - RX window 2 (`MAX_LENGTH=100`): 470 messages, all wire CRCs valid
+    (305 `RX_SHORT` with max length 28 bytes, 165 `RX_LONG`);
+  - `GET_STATS` drop counters were all 0 (`max_sig_len=322`);
+  - TX checks all passed: 23-byte and 1501-byte frames → `TX_FRAME_NACK` 0x01,
+    bad CRC → 0x05, probe request and 1500-byte frame → `TX_FRAME_RSP`.
+
 ### Earlier hardware validation — ESP32-WROVER (v7 path)
 
 Before the shared modular refactor, ESP32-WROVER hardware validation with
@@ -688,10 +706,10 @@ ESP-IDF v6.1.1 verified:
   16 `RX_LONG`), frame numbers contiguous with no gaps, all drop counters 0.
 
 The refactored shared firmware builds and links for ESP32 (PSRAM + internal
-backends compiled); WROVER runtime re-validation with the refactored build is
-deferred pending the host-side USB serial driver issue. The same image covers
-ESP32-WROOM/no-PSRAM via runtime fallback to the internal-SRAM backend; that
-configuration is also deferred for hardware validation.
+backends compiled) and has been validated on ESP32-WROVER using the PSRAM
+backend. The same image covers ESP32-WROOM/no-PSRAM via runtime fallback to
+the internal-SRAM backend; that configuration is deferred for hardware
+validation.
 
 ### Internal-SRAM path profiling (local instrumented C3 builds)
 
@@ -734,5 +752,5 @@ tracked production firmware:
   command 6,128 / 8,192 bytes free.
 
 Deferred hardware coverage: ESP32-WROOM/no-PSRAM internal-SRAM path on actual
-hardware, ESP32-WROVER refactored build re-run, other supported target boards,
-and a hard realistic busy-RF-environment load test.
+hardware, other supported target boards, and a hard realistic
+busy-RF-environment load test.

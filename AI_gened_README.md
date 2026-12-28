@@ -55,7 +55,7 @@ tree. ESP32-H2 and ESP32-P4 are excluded because they have no native Wi-Fi.
 
 | ESP-IDF target | CPU cores | Default host transport | `CONFIG_SPIRAM` default | Notes |
 |---|---:|---|---|---|
-| `esp32` | 2 | UART0 | enabled, optional at runtime | Covers ESP32-WROVER (PSRAM) and ESP32-WROOM/no-PSRAM (falls back to internal ring) |
+| `esp32` | 2 | UART0 | enabled, optional at runtime | Covers ESP32-WROVER (PSRAM, hardware validated) and ESP32-WROOM/no-PSRAM (falls back to internal ring) |
 | `esp32s2` | 1 | UART0 | enabled, optional at runtime | Internal or PSRAM backend chosen at boot |
 | `esp32s3` | 2 | USB-Serial/JTAG | enabled, optional at runtime | Internal or PSRAM backend chosen at boot |
 | `esp32c2` | 1 | UART0 | not compiled | Internal-SRAM backend only |
@@ -68,10 +68,10 @@ tree. ESP32-H2 and ESP32-P4 are excluded because they have no native Wi-Fi.
 The radio is 2.4 GHz only and receives one 20 MHz channel at a time.
 
 Hardware validation status: the shared refactored firmware has been flashed
-and self-tested on ESP32-C3; ESP32-WROVER previously passed hardware
-validation and the refactored ESP32 image builds and links. ESP32-WROOM with
-PSRAM disabled, the remaining targets, and busy-RF-environment load testing
-are deferred. See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) §11.
+and self-tested on ESP32-C3 (internal-SRAM backend, USB-Serial/JTAG) and
+ESP32-WROVER (PSRAM backend, UART). ESP32-WROOM with PSRAM disabled, the
+remaining target boards, and busy-RF-environment load testing are deferred.
+See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) §11.
 
 ## Firmware: build and flash
 
